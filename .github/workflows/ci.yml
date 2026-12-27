@@ -1,0 +1,33 @@
+name: Codec
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - compiler: g++
+            sanitize: 'OFF'
+            photos: 'ON'
+          - compiler: clang++
+            sanitize: 'ON'
+            photos: 'OFF'
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libpng-dev libavcodec-dev libavutil-dev libswscale-dev python3-pil python3-numpy
+      - run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} \
+            -DSBPS_SANITIZE=${{ matrix.sanitize }} -DSBPS_PHOTOS=${{ matrix.photos }}
+          cmake --build build --parallel 2
+          ctest --test-dir build --output-on-failure
+      - if: matrix.sanitize == 'OFF'
+        run: |
+          cmake --build build --target ablation
+          python3 tests/gen_images.py build/images
+          python3 tests/bench.py build/compress build/images/*.png
+          build/ablation build/images/{gradient,photo_like}.png

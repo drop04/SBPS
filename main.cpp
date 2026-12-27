@@ -1,221 +1,190 @@
-#include <iostream>
-#include <iomanip>
-#include <string>
+#include "internal.hpp"
+#include <charconv>
 #include <chrono>
-#include <filesystem>
 #include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <sstream>
 
-#include "Header_Files/pipeline.h"
-#include "Header_Files/image_io.h"
-#include "Header_Files/stage1_segmentation.h"
-#include "Header_Files/stage2_saliency.h"
-#include "Header_Files/stage3_slicing.h"
-#include "Header_Files/stage4_entropy.h"
-#include "Header_Files/stage5_bitstream.h"
-
-using Clock = std::chrono::high_resolution_clock;
-
-static auto tic() { 
-    return Clock::now(); 
-}
-
-static double toc(const Clock::time_point& t0) {
-    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-}
- 
-//  Encode pipeline 
-static void encode(const std::string& inputPNG, const std::string& outputSBPS, const std::string& debugDir = "") {
-
-    auto T0 = tic();
-
-    std::cout << std::endl <<  "ENCODE: " << inputPNG << std::endl;
-    
-    Image img = loadPNG(inputPNG);
-    std::cout << "[Input]   " << img.width << "×" << img.height << " RGB  (" << (size_t)img.width * img.height * 3 << " bytes)\n\n";
-    
-    if (!debugDir.empty()) 
-        std::filesystem::create_directories(debugDir);
-
-    // Stage 1: segmentation
-    auto t1 = tic();
-    SegmentationMask seg = segment(img);
-    std::cout << "          [" << toc(t1) << " ms]\n\n";
-    if (!debugDir.empty()) 
-        saveSegPNG(debugDir + "/seg.png", seg);
-
-    // Stage 2: saliency + importance fusion -> 3 tiers
-    auto t2 = tic();
-    SaliencyMap sal = generateSaliency(img);
-    ImportanceMap imp = fuseImportance(seg, sal);
-    std::cout << "          [" << toc(t2) << " ms]\n\n";
-    if (!debugDir.empty()){
-        saveSaliencyPNG(debugDir + "/saliency.png", sal);
-        saveTierMapPNG(debugDir + "/tiermap.png", imp);
-    }
-
-    // Stage 3: decorrelate (colour transform + MED prediction) -> residual planes
-    auto t3 = tic();
-    ResidualPlanes rp = decorrelate(img);
-    std::cout << "[Stage 3] Decorrelation: G / R-G / B-G, MED prediction, zig-zag residuals\n";
-    std::cout << "          [" << toc(t3) << " ms]\n\n";
-    if (!debugDir.empty()) 
-        saveResidualPNG(debugDir + "/residual.png", rp);
-
-    {   // Cheap self-check of this stage before spending time on entropy coding
-        bool ok = verifyLossless(img, reconstruct(rp));
-        std::cout << "[Verify] Decorrelation round-trip lossless: " << (ok ? "✓ PASS" : "✗ FAIL") << "\n\n";
-        if(!ok) 
-            throw std::runtime_error("decorrelation is not invertible (bug)");
-    }
-
-    // Stage 4: context-modelled range coding
-    auto t4 = tic();
-    EncodedStream es = encodeStream(std::move(rp), imp.tier);
-    std::cout << "[Stage 4] Entropy coding: " << es.payload.size() << " payload bytes + " << es.tierMapBytes.size() << " tier-map bytes\n";
-    std::cout << "          [" << toc(t4) << " ms]\n\n";
-
-    // Stage 5: container
-    auto t5 = tic();
-    const size_t modelledBytes = HEADER_BYTES + es.tierMapBytes.size() + es.payload.size();
-    const bool useStored = STORED_HEADER_BYTES + img.data.size() <= modelledBytes;
-
-    if (useStored) 
-        writeStoredFile(outputSBPS, img.width, img.height, crc32(img.data), img.data);
-    else           
-        writeCompressedFile(outputSBPS, img.width, img.height, crc32(img.data), es);
-
-    std::cout << "[Stage 5] Written to " << outputSBPS << (useStored ? "  (stored mode)" : "") << "\n";
-    std::cout << "          [" << toc(t5) << " ms]\n\n";
-
-    printStats(img.width, img.height, es, outputSBPS, useStored);
-    std::cout << "[Total encode time] " << toc(T0) << " ms\n\n";
-}
- 
-//  Decode pipeline 
-static void decode(const std::string& inputSBPS, const std::string& outputPNG) {
-
-    auto T0 = tic();
-
-    std::cout << std::endl <<   "  DECODE: " << inputSBPS << std::endl;
-    std::cout << std::endl;
-
-    DeserializedStream ds = readCompressedFile(inputSBPS);
-    std::cout << "[Stage 5] Read " << inputSBPS << " — " << ds.W << "×" << ds.H << "\n";
-
-    Image img;
-    if (ds.stored) {
-        img.width = ds.W; img.height = ds.H; img.channels = 3;
-        img.data = std::move(ds.raw);
-    } 
-    else {
-        ResidualPlanes rp;
-        std::vector<uint8_t> tier;
-        decodeStream(ds.tierMapBytes, ds.payload, ds.W, ds.H, rp, tier);
-        img = reconstruct(rp);
-    }
-    if (crc32(img.data) != ds.crc)
-        throw std::runtime_error("checksum mismatch — file is corrupt");
-
-    savePNG(outputPNG, img);
-    std::cout << "[Output]  Saved to " << outputPNG << "  (checksum OK)\n";
-    std::cout << "[Total decode time] " << toc(T0) << " ms\n\n";
-}
-
-// converts the input image to PNG 
-static std::string toPNG(const std::string& inputPath){
-    std::filesystem::path input = inputPath;
-
-    if(!std::filesystem::exists(input)){
-        std::cerr << "Invalid Input !!" << std::endl << "Please check File Path" << std::endl;
-        return "";
-    }
-
-    std::string cmd1 = "file --mime-type -b " + inputPath;
-    FILE* pipe = popen(cmd1.c_str(), "r");
-    if(!pipe){
-        std::cerr << "Failed to execute --mime-type command" << std::endl;
-        return "";
-    }
-    char buffer[150];
-    std::string result = "";
-
-    while(fgets(buffer, sizeof(buffer), pipe) != nullptr){
-        result += buffer;
-    }
-
-    pclose(pipe);
-
-    if(result.find("Image/") != 0){
-        std::cerr << "Input is NOT AN IMAGE" << std::endl;
-        return "";
-    }
-
-    std::filesystem::path output = input;
-    output.replace_extension(".png");
-
-    std::string cmd = "python3 -c \"from PIL import Image; Image.open('" + std::string(input) 
-                       + "').convert('RGB').save('" + std::string(output) + "')\"";
-    
-    system(cmd.c_str());
-    return std::string(output);
-}
-
-//  Main
-static int usage() {
+namespace {
+namespace fs = std::filesystem;
+using namespace sbps;
+using detail::require;
+int usage() {
     std::cerr << "Usage:\n"
-              << "  compress encode <input.png> <output.sbps> [debug_dir]\n"
-              << "  compress decode <input.sbps> <output.png>\n"
-              << "  compress roundtrip <input.png>   (encode+decode+verify)\n";
+                 "  compress encode IMAGE OUTPUT.sbps [DEBUG_DIR] [options]\n"
+                 "  compress roundtrip IMAGE [options]\n"
+                 "  compress decode INPUT.sbps OUTPUT.png [--threads N]\n"
+                 "  compress preview INPUT.sbps OUTPUT.png [TILES]\n"
+                 "Options: --fast | --balanced | --saliency | --best, --threads 1..16,\n"
+                 "         --stats, --verify, --progressive\n";
     return 1;
 }
 
-int main(int argc, char** argv) {
-    if (argc < 2) {
-        return usage();
+unsigned number(const std::string &text) {
+    unsigned n = 0;
+    auto end = text.data() + text.size();
+    auto result = std::from_chars(text.data(), end, n);
+    require(result.ec == std::errc{} && result.ptr == end, "Expected unsigned integer");
+    return n;
+}
+
+void distinct(const fs::path &source, const fs::path &target) {
+    require(fs::weakly_canonical(source) != fs::weakly_canonical(target) &&
+                (!fs::exists(target) || !fs::equivalent(source, target)),
+            "Input and output paths must differ");
+}
+
+// Use a newly created sibling directory. Renaming the completed file on
+// the same filesystem keeps the previous output intact on failure.
+template <class Write> void publish(const fs::path &target, Write write) {
+    require(!fs::exists(target) || fs::is_regular_file(target), "Expected a file destination");
+    fs::path dir;
+    std::random_device random;
+    for (int i = 0; i < 8; ++i) {
+        dir = target.parent_path() / (".sbps-" + std::to_string(random()));
+        if (fs::create_directory(dir))
+            break;
+        dir.clear();
     }
-
-    std::string mode = argv[1];
+    require(!dir.empty(), "Cannot create temporary output directory");
+    auto tmp = dir / "output";
     try {
-        if (mode == "encode" && argc >= 4) {
-            std::string output = toPNG(argv[2]);
+        write(tmp);
+        fs::rename(tmp, target);
+    } catch (...) {
+        std::error_code ignored;
+        fs::remove(tmp, ignored);
+        fs::remove(dir, ignored);
+        throw;
+    }
+    fs::remove(dir);
+}
 
-            encode(output, argv[3], argc >= 5 ? argv[4] : "");
-        } 
-        else if (mode == "decode" && argc >= 4) {
-            decode(argv[2], argv[3]);
-        } 
-        else if (mode == "roundtrip" && argc >= 3) {
-            namespace fs = std::filesystem;
-            fs::path tmp = fs::temp_directory_path() / "sbps_roundtrip";
-            fs::create_directories(tmp);
-            std::string sbps = (tmp / "rt.sbps").string();
-            std::string outPNG = (tmp / "rt_decoded.png").string();
-            
-            std::string output = toPNG(argv[2]);
+void debugImages(const Image &image, const Options &options, const fs::path &dir,
+                 const fs::path &source, const fs::path &target) {
+    fs::create_directories(dir);
+    auto save = [&](const char *name, const Image &data) {
+        auto path = dir / name;
+        distinct(source, path);
+        distinct(target, path);
+        publish(path, [&](const auto &tmp) { savePNG(tmp, data); });
+    };
+    auto maps = detail::analyze(image, options);
+    save("seg.png", maps.classes);
+    save("saliency.png", maps.saliency);
+    Image colors{image.width, image.height, 3, 8, {}};
+    colors.data.resize(colors.byteCount());
+    for (size_t i = 0; i < maps.tiers.data.size(); ++i)
+        colors.data[3 * i + maps.tiers.data[i] - 1] = 255;
+    save("tiermap.png", colors);
+    auto residual = detail::transform(image, false).planes.front();
+    for (auto &v : residual)
+        v = static_cast<uint8_t>(std::min(255, 16 * std::abs(detail::unzigzag(v))));
+    save("residual.png", Image{image.width, image.height, 1, 8, std::move(residual)});
+}
 
-            encode(output, sbps, (tmp / "debug").string());
-            decode(sbps, outPNG);
-
-            Image original = loadPNG(std::string(output));
-            Image decoded  = loadPNG(outPNG);
-            bool lossless = verifyLossless(original, decoded);
-
-            std::cout << std::endl << "  LOSSLESS VERIFICATION  " << std::endl;
-            std::cout << "  Result: " << (lossless ? "✓ PERFECT LOSSLESS RECONSTRUCTION"
-                                                   : "✗ MISMATCH — BUG IN PIPELINE");
-            std::cout << std::endl;
-
-            if (!lossless) {
-                return 1;
-            }
-        } 
-        else {
-            return usage();
+int run(int argc, char **argv) {
+    if (argc < 3)
+        return usage();
+    std::string command = argv[1];
+    bool check = command == "roundtrip", encodeMode = command == "encode" || check;
+    if ((!check && argc < 4) || (!encodeMode && command != "decode" && command != "preview"))
+        return usage();
+    fs::path source = argv[2], target = check ? fs::path{} : argv[3], debug;
+    bool verify = check, stats = false, modeGiven = false;
+    Options options;
+    if (!check)
+        distinct(source, target);
+    if (command == "preview" && argc > 5)
+        return usage();
+    for (int i = check ? 3 : 4; i < argc && command != "preview"; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--threads" && i + 1 < argc) {
+            options.threads = number(argv[++i]);
+            require(options.threads >= 1 && options.threads <= 16, "Thread count must be 1..16");
+            continue;
         }
-    } 
-    catch (const std::exception& e) {
+        if (!encodeMode)
+            return usage();
+        if (arg == "--stats")
+            stats = true;
+        else if (arg == "--verify")
+            verify = true;
+        else if (arg == "--progressive")
+            options.progressive = true;
+        else if (!check && !arg.empty() && arg[0] != '-' && debug.empty())
+            debug = arg;
+        else if (!modeGiven) {
+            modeGiven = true;
+            if (arg == "--fast")
+                options.mode = Mode::Fast;
+            else if (arg == "--balanced")
+                options.mode = Mode::Balanced;
+            else if (arg == "--best")
+                options.mode = Mode::Best;
+            else if (arg == "--saliency")
+                options.mode = Mode::Saliency;
+            else
+                return usage();
+        } else
+            return usage();
+    }
+    if (!encodeMode) {
+        std::ifstream in(source, std::ios::binary);
+        require(bool(in), "Cannot open input file");
+        auto image = command == "preview" ? preview(in, argc == 5 ? number(argv[4]) : 0)
+                                          : decode(in, options.threads);
+        publish(target, [&](const auto &tmp) { savePNG(tmp, image); });
+        return 0;
+    }
+    auto image = loadImage(source);
+    if (!debug.empty())
+        debugImages(image, options, debug, source, target);
+    Stats report;
+    auto start = std::chrono::steady_clock::now();
+    auto compress = [&](std::ostream &out) {
+        encode(image, out, options, stats ? &report : nullptr);
+        auto ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                .count();
+        std::cout << image.width << "x" << image.height << "  " << image.data.size()
+                  << " raw bytes -> " << out.tellp() << " bytes  " << ms << " ms\n";
+    };
+    auto compare = [&](std::istream &in) {
+        require(decode(in, options.threads) == image, "Round trip mismatch");
+        std::cout << "Lossless verification passed\n";
+    };
+    if (check) {
+        std::stringstream stream;
+        compress(stream);
+        compare(stream);
+    } else
+        publish(target, [&](const auto &tmp) {
+            std::ofstream out(tmp, std::ios::binary);
+            out.exceptions(std::ios::failbit | std::ios::badbit);
+            compress(out);
+            out.close();
+            if (verify) {
+                std::ifstream in(tmp, std::ios::binary);
+                compare(in);
+            }
+        });
+    if (stats)
+        std::cout << "tiles=" << report.tiles << " stored=" << report.stored
+                  << " adaptive=" << report.adaptive << " tiered=" << report.tiered
+                  << " map_bytes=" << report.mapBytes << " payload_bytes=" << report.payloadBytes
+                  << " estimated_bits=" << report.tierBits[0] << "," << report.tierBits[1] << ","
+                  << report.tierBits[2] << "\n";
+    return 0;
+}
+} // namespace
+int main(int argc, char **argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception &e) {
         std::cerr << "error: " << e.what() << "\n";
         return 2;
     }
-    return 0;
 }
